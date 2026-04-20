@@ -1,0 +1,1359 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Bey Sast Dashboard</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="owasp-map.js"></script>
+<style>
+  body { font-family: 'Inter', system-ui, -apple-system, sans-serif; }
+  .sidebar-link.active { background: rgba(59,130,246,0.1); color: #3b82f6; border-right: 3px solid #3b82f6; }
+  .sidebar-link:hover { background: rgba(59,130,246,0.05); }
+  .toast { animation: slideIn 0.3s ease; }
+  @keyframes slideIn { from { transform: translateX(100%); opacity:0; } to { transform: translateX(0); opacity:1; } }
+  .slide-panel { transition: transform 0.3s ease; }
+  .slide-panel.open { transform: translateX(0); }
+  .slide-panel.closed { transform: translateX(100%); }
+  .severity-error { @apply bg-red-100 text-red-700; }
+  .severity-warning { @apply bg-yellow-100 text-yellow-700; }
+  .severity-note { @apply bg-blue-100 text-blue-700; }
+  .severity-none { @apply bg-gray-100 text-gray-500; }
+  .finding-row-error { @apply bg-red-50; }
+  .finding-row-warning { @apply bg-yellow-50; }
+  .finding-row-note { @apply bg-blue-50; }
+  pre code { font-size: 0.8rem; }
+  .tab-btn.active { @apply border-b-2 border-blue-500 text-blue-600; }
+</style>
+</head>
+<body class="bg-gray-50 text-gray-800 h-screen flex flex-col">
+
+<!-- Header -->
+<header class="bg-white border-b px-6 py-3 flex items-center justify-between flex-shrink-0">
+  <div class="flex items-center gap-3">
+    <span class="text-xl font-bold text-gray-900">🔍 Bey Sast Dashboard</span>
+    <span class="text-xs text-gray-400">v1.0.0</span>
+  </div>
+  <div class="flex items-center gap-4">
+    <span id="api-status" class="text-sm flex items-center gap-1">
+      <span id="api-dot" class="w-2 h-2 rounded-full bg-gray-400 inline-block"></span>
+      <span id="api-label">API</span>
+    </span>
+  </div>
+</header>
+
+<div class="flex flex-1 overflow-hidden">
+  <!-- Sidebar -->
+  <nav class="w-52 bg-white border-r flex-shrink-0 flex flex-col">
+    <div class="py-4 flex-1">
+      <a href="#/" class="sidebar-link block px-6 py-2.5 text-sm font-medium text-gray-700 cursor-pointer">🏠 Home</a>
+      <a href="#/repos" class="sidebar-link block px-6 py-2.5 text-sm font-medium text-gray-700 cursor-pointer">📦 Repos</a>
+      <a href="#/scans" class="sidebar-link block px-6 py-2.5 text-sm font-medium text-gray-700 cursor-pointer">🔍 Scans</a>
+      <a href="#/reports" class="sidebar-link block px-6 py-2.5 text-sm font-medium text-gray-700 cursor-pointer">📊 Reports</a>
+      <a href="#/settings" class="sidebar-link block px-6 py-2.5 text-sm font-medium text-gray-700 cursor-pointer">⚙️ Settings</a>
+    </div>
+    <div class="border-t p-4">
+      <a href="/api/health" target="_blank" class="text-xs text-gray-400 hover:text-gray-600">API Docs ↗</a>
+    </div>
+  </nav>
+
+  <!-- Main Content -->
+  <main id="page-content" class="flex-1 overflow-y-auto p-6">
+  </main>
+</div>
+
+<!-- Toast Container -->
+<div id="toast-container" class="fixed top-4 right-4 z-50 flex flex-col gap-2"></div>
+
+<!-- Finding Detail Panel (slide-in) -->
+<div id="detail-panel" class="slide-panel closed fixed top-0 right-0 h-full w-[600px] bg-white shadow-2xl z-40 overflow-y-auto">
+  <div class="sticky top-0 bg-white border-b px-6 py-4 flex items-center justify-between">
+    <h3 class="font-bold text-lg">Finding Detail</h3>
+    <button onclick="closeDetailPanel()" class="text-gray-400 hover:text-gray-600 text-xl">&times;</button>
+  </div>
+  <div id="detail-content" class="p-6"></div>
+</div>
+<div id="detail-overlay" class="hidden fixed inset-0 bg-black/20 z-30" onclick="closeDetailPanel()"></div>
+
+<script>
+// ── Global State ──
+const API = '/api';
+const charts = {};
+let currentReport = null;
+let currentFindings = []; // store findings by index to avoid inline JSON
+let aiCache = new Map();
+
+// ── Utilities ──
+function toast(msg, type = 'info') {
+  const colors = { info: 'bg-blue-500', error: 'bg-red-500', success: 'bg-green-500' };
+  const el = $(`<div class="toast ${colors[type] || colors.info} text-white px-4 py-2 rounded shadow text-sm">${msg}</div>`);
+  $('#toast-container').append(el);
+  setTimeout(() => el.remove(), 4000);
+}
+
+function api(method, path, data) {
+  return $.ajax({
+    method, url: API + path,
+    contentType: 'application/json',
+    data: data ? JSON.stringify(data) : undefined,
+  }).fail((xhr) => {
+    const err = xhr.responseJSON?.error?.message || xhr.statusText;
+    toast(err, 'error');
+  });
+}
+
+function destroyChart(id) {
+  if (charts[id]) { charts[id].destroy(); delete charts[id]; }
+}
+
+function severityBadge(level) {
+  const cls = { error: 'severity-error', warning: 'severity-warning', note: 'severity-note', none: 'severity-none' };
+  return `<span class="px-2 py-0.5 rounded text-xs font-medium ${cls[level] || cls.none}">${level}</span>`;
+}
+
+function timeAgo(dateStr) {
+  if (!dateStr) return '—';
+  const diff = Date.now() - new Date(dateStr).getTime();
+  const mins = Math.floor(diff / 60000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
+}
+
+function formatDate(d) { return d ? new Date(d).toLocaleString() : '—'; }
+
+// ── Router ──
+function navigate() {
+  const hash = window.location.hash || '#/';
+  const route = hash.replace('#', '');
+
+  $('.sidebar-link').removeClass('active');
+  $(`.sidebar-link[href="${hash}"]`).addClass('active');
+
+  if (route === '/' || route === '') renderHome();
+  else if (route === '/repos') renderRepos();
+  else if (route === '/scans') renderScans();
+  else if (route === '/reports') renderReports();
+  else if (route === '/settings') renderSettings();
+  else renderHome();
+}
+
+window.addEventListener('hashchange', navigate);
+
+// ── Check API Health ──
+function checkHealth() {
+  api('GET', '/health').done((data) => {
+    $('#api-dot').removeClass('bg-gray-400 bg-red-500').addClass('bg-green-500');
+    $('#api-label').text('API ✅');
+  }).fail(() => {
+    $('#api-dot').removeClass('bg-gray-400 bg-green-500').addClass('bg-red-500');
+    $('#api-label').text('API ❌');
+  });
+}
+
+// ── Page: Home ──
+async function renderHome() {
+  const $p = $('#page-content').html('<div class="animate-pulse text-gray-400">Loading...</div>');
+  try {
+    const [reports, repos] = await Promise.all([api('GET', '/reports'), api('GET', '/repos')]);
+    let totalE = 0, totalW = 0, totalN = 0;
+    reports.forEach(r => { totalE += r.summary?.error || 0; totalW += r.summary?.warning || 0; totalN += r.summary?.note || 0; });
+
+    const lastScan = reports.length > 0 ? timeAgo(reports[0].timestamp) : '—';
+    const prevReport = reports.length > 1 ? reports[1] : null;
+    const deltaE = prevReport ? totalE - (prevReport.summary?.error || 0) : 0;
+    const deltaW = prevReport ? totalW - (prevReport.summary?.warning || 0) : 0;
+
+    $p.html(`
+      <h2 class="text-2xl font-bold mb-6">Home</h2>
+      <div class="grid grid-cols-2 md:grid-cols-5 gap-4 mb-8">
+        <div class="bg-white rounded-lg shadow p-4"><div class="text-sm text-gray-500">Repos</div><div class="text-2xl font-bold">${repos.length}</div></div>
+        <div class="bg-white rounded-lg shadow p-4"><div class="text-sm text-gray-500">Scans</div><div class="text-2xl font-bold">${reports.length}</div></div>
+        <div class="bg-white rounded-lg shadow p-4"><div class="text-sm text-gray-500">Errors</div><div class="text-2xl font-bold text-red-600">${totalE}</div><div class="text-xs ${deltaE > 0 ? 'text-red-500' : 'text-green-500'}">${deltaE > 0 ? '▲' : '▼'} ${Math.abs(deltaE)}</div></div>
+        <div class="bg-white rounded-lg shadow p-4"><div class="text-sm text-gray-500">Warnings</div><div class="text-2xl font-bold text-yellow-600">${totalW}</div><div class="text-xs ${deltaW > 0 ? 'text-red-500' : 'text-green-500'}">${deltaW > 0 ? '▲' : '▼'} ${Math.abs(deltaW)}</div></div>
+        <div class="bg-white rounded-lg shadow p-4"><div class="text-sm text-gray-500">Last Scan</div><div class="text-2xl font-bold">${lastScan}</div></div>
+      </div>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
+        <div class="bg-white rounded-lg shadow p-6"><h3 class="text-lg font-semibold mb-4">Severity Distribution</h3><canvas id="home-severity"></canvas></div>
+        <div class="bg-white rounded-lg shadow p-6"><h3 class="text-lg font-semibold mb-4">Issues per Repo</h3><canvas id="home-repo-bar"></canvas></div>
+      </div>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
+        <div class="bg-white rounded-lg shadow p-6"><h3 class="text-lg font-semibold mb-4">Error Trend (Recent)</h3><canvas id="home-trend"></canvas></div>
+        <div class="bg-white rounded-lg shadow p-6"><h3 class="text-lg font-semibold mb-4">Top 10 Rules</h3><canvas id="home-rules"></canvas></div>
+      </div>
+      <div class="bg-white rounded-lg shadow p-6">
+        <h3 class="text-lg font-semibold mb-4">Recent Scans</h3>
+        <table class="w-full text-sm">
+          <thead><tr class="border-b text-left"><th class="py-2 px-3">Repo</th><th class="py-2 px-3">Ref</th><th class="py-2 px-3">Mode</th><th class="py-2 px-3">Date</th><th class="py-2 px-3">E</th><th class="py-2 px-3">W</th><th class="py-2 px-3">Actions</th></tr></thead>
+          <tbody>${reports.slice(0, 10).map(r => `
+            <tr class="border-b hover:bg-gray-50">
+              <td class="py-2 px-3 font-medium">${r.repo}</td>
+              <td class="py-2 px-3">${r.ref}</td>
+              <td class="py-2 px-3">${r.type}</td>
+              <td class="py-2 px-3">${formatDate(r.timestamp)}</td>
+              <td class="py-2 px-3 text-red-600">${r.summary?.error || 0}</td>
+              <td class="py-2 px-3 text-yellow-600">${r.summary?.warning || 0}</td>
+              <td class="py-2 px-3"><button onclick="viewReport('${r.id}')" class="text-blue-500 hover:underline text-xs">View</button></td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    `);
+
+    // Charts
+    destroyChart('home-severity');
+    charts['home-severity'] = new Chart($('#home-severity'), {
+      type: 'doughnut',
+      data: { labels: ['Error','Warning','Note'], datasets: [{ data: [totalE, totalW, totalN], backgroundColor: ['#ef4444','#eab308','#3b82f6'] }] },
+      options: { responsive: true, plugins: { legend: { position: 'bottom' } } }
+    });
+
+    // Issues per repo
+    const repoMap = {};
+    reports.forEach(r => {
+      if (!repoMap[r.repo]) repoMap[r.repo] = { error: 0, warning: 0, note: 0 };
+      repoMap[r.repo].error += r.summary?.error || 0;
+      repoMap[r.repo].warning += r.summary?.warning || 0;
+      repoMap[r.repo].note += r.summary?.note || 0;
+    });
+    destroyChart('home-repo-bar');
+    charts['home-repo-bar'] = new Chart($('#home-repo-bar'), {
+      type: 'bar',
+      data: { labels: Object.keys(repoMap), datasets: [
+        { label: 'Error', data: Object.values(repoMap).map(v => v.error), backgroundColor: '#ef4444' },
+        { label: 'Warning', data: Object.values(repoMap).map(v => v.warning), backgroundColor: '#eab308' },
+        { label: 'Note', data: Object.values(repoMap).map(v => v.note), backgroundColor: '#3b82f6' },
+      ]},
+      options: { responsive: true, scales: { x: { stacked: true }, y: { stacked: true } }, plugins: { legend: { position: 'bottom' } } }
+    });
+
+    // Error trend
+    const trendData = reports.slice(0, 15).reverse();
+    destroyChart('home-trend');
+    charts['home-trend'] = new Chart($('#home-trend'), {
+      type: 'line',
+      data: { labels: trendData.map(r => new Date(r.timestamp).toLocaleDateString()), datasets: [
+        { label: 'Errors', data: trendData.map(r => r.summary?.error || 0), borderColor: '#ef4444', fill: false, tension: 0.3 },
+        { label: 'Warnings', data: trendData.map(r => r.summary?.warning || 0), borderColor: '#eab308', fill: false, tension: 0.3 },
+      ]},
+      options: { responsive: true, plugins: { legend: { position: 'bottom' } } }
+    });
+
+    // Top rules placeholder
+    destroyChart('home-rules');
+    charts['home-rules'] = new Chart($('#home-rules'), {
+      type: 'bar',
+      data: { labels: ['No data yet'], datasets: [{ data: [0], backgroundColor: '#6b7280' }] },
+      options: { indexAxis: 'y', responsive: true, plugins: { legend: { display: false } } }
+    });
+  } catch { $p.html('<p class="text-red-500">Failed to load dashboard data.</p>'); }
+}
+
+// ── Page: Repos ──
+async function renderRepos() {
+  const $p = $('#page-content').html('<div class="animate-pulse text-gray-400">Loading...</div>');
+  try {
+    const repos = await api('GET', '/repos');
+    $p.html(`
+      <div class="flex items-center justify-between mb-6">
+        <h2 class="text-2xl font-bold">Repositories</h2>
+        <button onclick="showAddRepoForm()" class="bg-blue-500 text-white px-4 py-2 rounded-lg text-sm hover:bg-blue-600">+ Add Repository</button>
+      </div>
+      <div id="add-repo-panel" class="hidden bg-white rounded-lg shadow p-6 mb-6"></div>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4" id="repo-grid">
+        ${repos.length === 0 ? '<p class="text-gray-400 col-span-2">No repositories registered. Click "+ Add Repository" to get started.</p>' : ''}
+        ${repos.map(r => `
+          <div class="bg-white rounded-lg shadow p-5">
+            <div class="flex items-center justify-between mb-2">
+              <h3 class="font-bold text-lg">${r.name}</h3>
+              <span class="text-xs text-gray-400">${r.provider}</span>
+            </div>
+            <div class="text-sm text-gray-500 mb-1">${r.auth === 'pat' ? '🔑 PAT' : '🔐 SSH'}</div>
+            <div class="text-xs text-gray-400 mb-1">Last pull: ${timeAgo(r.lastPull)}</div>
+            <div class="text-xs text-gray-400 mb-3">Last scan: ${timeAgo(r.lastScan)}</div>
+            <div class="flex gap-2">
+              <div class="relative">
+                <button onclick="this.nextElementSibling.classList.toggle('hidden')" class="bg-gray-100 px-3 py-1.5 rounded text-xs hover:bg-gray-200">Pull ▼</button>
+                <div class="hidden absolute z-10 bg-white shadow-lg rounded mt-1 p-3 w-64">
+                  <div class="mb-2"><label class="text-xs text-gray-500">Branch</label><input class="w-full border rounded px-2 py-1 text-sm" id="pull-ref-${r.name}" placeholder="main"></div>
+                  <button onclick="doPull('${r.name}')" class="bg-blue-500 text-white px-3 py-1 rounded text-xs w-full">Pull Branch</button>
+                </div>
+              </div>
+              <div class="relative">
+                <button onclick="this.nextElementSibling.classList.toggle('hidden')" class="bg-gray-100 px-3 py-1.5 rounded text-xs hover:bg-gray-200">Scan ▼</button>
+                <div class="hidden absolute z-10 bg-white shadow-lg rounded mt-1 p-3 w-64">
+                  <div class="mb-2"><label class="text-xs text-gray-500">Mode</label>
+                    <select class="w-full border rounded px-2 py-1 text-sm" id="scan-mode-${r.name}" onchange="toggleScanFields('${r.name}')">
+                      <option value="branch">Branch</option><option value="tag">Tag</option><option value="pr">PR</option>
+                    </select></div>
+                  <div class="mb-2" id="scan-ref-group-${r.name}">
+                    <label class="text-xs text-gray-500" id="scan-ref-label-${r.name}">Branch name <span class="text-red-500">*</span></label>
+                    <input class="w-full border rounded px-2 py-1 text-sm" id="scan-ref-${r.name}" placeholder="main" required>
+                  </div>
+                  <div class="mb-2 hidden" id="scan-target-group-${r.name}">
+                    <label class="text-xs text-gray-500">Target branch <span class="text-red-500">*</span></label>
+                    <input class="w-full border rounded px-2 py-1 text-sm" id="scan-target-${r.name}" placeholder="main">
+                  </div>
+                  <label class="flex items-center gap-2 text-xs mb-2"><input type="checkbox" id="scan-pull-${r.name}" checked> Pull first</label>
+                  <div id="scan-error-${r.name}" class="text-red-500 text-xs mb-2 hidden"></div>
+                  <button onclick="doScan('${r.name}')" class="bg-green-500 text-white px-3 py-1 rounded text-xs w-full">Start Scan</button>
+                </div>
+              </div>
+              <button onclick="doRemoveRepo('${r.name}')" class="bg-red-50 text-red-600 px-3 py-1.5 rounded text-xs hover:bg-red-100">Remove</button>
+            </div>
+            <div id="repo-status-${r.name}" class="mt-3 text-xs text-gray-400"></div>
+          </div>
+        `).join('')}
+      </div>
+    `);
+  } catch { $p.html('<p class="text-red-500">Failed to load repositories.</p>'); }
+}
+
+function showAddRepoForm() {
+  $('#add-repo-panel').removeClass('hidden').html(`
+    <h3 class="font-semibold mb-4">Add Repository</h3>
+    <div class="grid grid-cols-2 gap-4">
+      <div><label class="text-xs text-gray-500">Name</label><input id="new-repo-name" class="w-full border rounded px-3 py-2 text-sm" placeholder="myapp"></div>
+      <div><label class="text-xs text-gray-500">URL</label><input id="new-repo-url" class="w-full border rounded px-3 py-2 text-sm" placeholder="https://github.com/org/repo.git"></div>
+      <div><label class="text-xs text-gray-500">Provider</label>
+        <select id="new-repo-provider" class="w-full border rounded px-3 py-2 text-sm">
+          <option>github</option><option>gitlab</option><option>bitbucket</option><option>azuredevops</option><option>generic</option>
+        </select></div>
+      <div><label class="text-xs text-gray-500">Auth</label>
+        <select id="new-repo-auth" class="w-full border rounded px-3 py-2 text-sm"><option value="pat">PAT</option><option value="ssh">SSH</option></select></div>
+      <div class="col-span-2"><label class="text-xs text-gray-500">PAT / Token</label><input id="new-repo-pat" type="password" class="w-full border rounded px-3 py-2 text-sm" placeholder="ghp_..."></div>
+    </div>
+    <div class="flex gap-2 mt-4">
+      <button onclick="saveRepo()" class="bg-blue-500 text-white px-4 py-2 rounded text-sm">Save Repository</button>
+      <button onclick="$('#add-repo-panel').addClass('hidden')" class="bg-gray-100 px-4 py-2 rounded text-sm">Cancel</button>
+    </div>
+  `);
+}
+
+async function saveRepo() {
+  const data = {
+    name: $('#new-repo-name').val(), url: $('#new-repo-url').val(),
+    provider: $('#new-repo-provider').val(), auth: $('#new-repo-auth').val(),
+    pat: $('#new-repo-pat').val(),
+  };
+  try {
+    await api('POST', '/repos', data);
+    toast('Repository added!', 'success');
+    renderRepos();
+  } catch {}
+}
+
+async function doPull(name) {
+  const ref = $(`#pull-ref-${name}`).val() || 'main';
+  $(`#repo-status-${name}`).text('Pulling...');
+  const evtSource = new EventSource(`${API}/repos/${name}/pull`);
+  // Can't POST with EventSource, use fetch instead
+  try {
+    const resp = await fetch(`${API}/repos/${name}/pull`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ref, type: 'branch' }),
+    });
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
+      for (const line of lines) {
+        if (line.startsWith('data: ')) {
+          const d = JSON.parse(line.slice(6));
+          $(`#repo-status-${name}`).text(d.message || d.type);
+        }
+      }
+    }
+    toast('Pull complete!', 'success');
+  } catch (err) { toast('Pull failed: ' + err.message, 'error'); }
+}
+
+function toggleScanFields(name) {
+  const mode = $(`#scan-mode-${name}`).val();
+  const $refLabel = $(`#scan-ref-label-${name}`);
+  const $targetGroup = $(`#scan-target-group-${name}`);
+  $(`#scan-error-${name}`).addClass('hidden');
+
+  if (mode === 'pr') {
+    $refLabel.html('Source branch <span class="text-red-500">*</span>');
+    $(`#scan-ref-${name}`).attr('placeholder', 'feature/my-branch');
+    $targetGroup.removeClass('hidden');
+  } else if (mode === 'tag') {
+    $refLabel.html('Tag name <span class="text-red-500">*</span>');
+    $(`#scan-ref-${name}`).attr('placeholder', 'v1.0.0');
+    $targetGroup.addClass('hidden');
+  } else {
+    $refLabel.html('Branch name <span class="text-red-500">*</span>');
+    $(`#scan-ref-${name}`).attr('placeholder', 'main');
+    $targetGroup.addClass('hidden');
+  }
+}
+
+async function doScan(name) {
+  const mode = $(`#scan-mode-${name}`).val();
+  const ref = $(`#scan-ref-${name}`).val().trim();
+  const target = $(`#scan-target-${name}`).val().trim();
+  const pull = $(`#scan-pull-${name}`).is(':checked');
+  const $err = $(`#scan-error-${name}`);
+
+  // Validation
+  if (!ref) {
+    $err.text(mode === 'pr' ? 'Source branch is required.' : `${mode === 'tag' ? 'Tag' : 'Branch'} name is required.`).removeClass('hidden');
+    $(`#scan-ref-${name}`).addClass('border-red-500').focus();
+    return;
+  }
+  if (mode === 'pr' && !target) {
+    $err.text('Target branch is required for PR mode.').removeClass('hidden');
+    $(`#scan-target-${name}`).addClass('border-red-500').focus();
+    return;
+  }
+  $err.addClass('hidden');
+  $(`#scan-ref-${name}, #scan-target-${name}`).removeClass('border-red-500');
+
+  const body = { name, mode, pull };
+  if (mode === 'pr') { body.source = ref; body.target = target; }
+  else { body.ref = ref; }
+
+  try {
+    const result = await api('POST', '/scans', body);
+    toast(`Scan started: ${result.scanId}`, 'success');
+    window.location.hash = '#/scans';
+  } catch {}
+}
+
+async function doRemoveRepo(name) {
+  if (!confirm(`Remove repository '${name}'?`)) return;
+  try {
+    await api('DELETE', `/repos/${name}`);
+    toast('Repository removed.', 'success');
+    renderRepos();
+  } catch {}
+}
+
+// ── Page: Scans ──
+async function renderScans() {
+  const $p = $('#page-content').html('<div class="animate-pulse text-gray-400">Loading...</div>');
+  try {
+    const scans = await api('GET', '/scans');
+    $p.html(`
+      <div class="flex items-center justify-between mb-6">
+        <h2 class="text-2xl font-bold">Scans</h2>
+        <button onclick="window.location.hash='#/repos'" class="bg-blue-500 text-white px-4 py-2 rounded-lg text-sm hover:bg-blue-600">+ New Scan</button>
+      </div>
+      <div id="active-scans-panel" class="mb-6"></div>
+      <div class="bg-white rounded-lg shadow p-6">
+        <h3 class="text-lg font-semibold mb-4">Scan History</h3>
+        <table class="w-full text-sm">
+          <thead><tr class="border-b text-left">
+            <th class="py-2 px-3">ID</th><th class="py-2 px-3">Repo</th><th class="py-2 px-3">Ref</th>
+            <th class="py-2 px-3">Mode</th><th class="py-2 px-3">Date</th><th class="py-2 px-3">E</th>
+            <th class="py-2 px-3">W</th><th class="py-2 px-3">Status</th><th class="py-2 px-3">Actions</th>
+          </tr></thead>
+          <tbody>
+            ${scans.map(s => `
+              <tr class="border-b hover:bg-gray-50">
+                <td class="py-2 px-3 font-mono text-xs">${s.scanId || s.id}</td>
+                <td class="py-2 px-3">${s.repo}</td>
+                <td class="py-2 px-3">${s.ref}</td>
+                <td class="py-2 px-3">${s.type}</td>
+                <td class="py-2 px-3">${formatDate(s.timestamp)}</td>
+                <td class="py-2 px-3 text-red-600">${s.summary?.error || 0}</td>
+                <td class="py-2 px-3 text-yellow-600">${s.summary?.warning || 0}</td>
+                <td class="py-2 px-3">${(s.summary?.error || 0) > 0 ? '❌' : '✅'}</td>
+                <td class="py-2 px-3 flex gap-2">
+                  <button onclick="viewReport('${s.scanId || s.id}')" class="text-blue-500 hover:underline text-xs">View</button>
+                  <div class="relative inline-block">
+                    <button onclick="this.nextElementSibling.classList.toggle('hidden')" class="text-gray-500 hover:underline text-xs">⬇</button>
+                    <div class="hidden absolute z-10 right-0 bg-white shadow-lg rounded mt-1 py-1 w-24">
+                      <a href="${API}/reports/${s.scanId || s.id}/download?format=sarif" class="block px-3 py-1 text-xs hover:bg-gray-100">SARIF</a>
+                      <a href="${API}/reports/${s.scanId || s.id}/download?format=json" class="block px-3 py-1 text-xs hover:bg-gray-100">JSON</a>
+                      <a href="${API}/reports/${s.scanId || s.id}/download?format=html" class="block px-3 py-1 text-xs hover:bg-gray-100">HTML</a>
+                    </div>
+                  </div>
+                </td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>
+    `);
+  } catch { $p.html('<p class="text-red-500">Failed to load scans.</p>'); }
+}
+
+// ── Page: Reports ──
+async function renderReports() {
+  const $p = $('#page-content').html('<div class="animate-pulse text-gray-400">Loading...</div>');
+  try {
+    const reports = await api('GET', '/reports');
+
+    // Build tree
+    const tree = {};
+    reports.forEach(r => {
+      if (!tree[r.repo]) tree[r.repo] = {};
+      if (!tree[r.repo][r.ref]) tree[r.repo][r.ref] = [];
+      tree[r.repo][r.ref].push(r);
+    });
+
+    $p.html(`
+      <h2 class="text-2xl font-bold mb-6">Reports</h2>
+      <div class="flex gap-6">
+        <div class="w-64 flex-shrink-0 bg-white rounded-lg shadow p-4 max-h-[calc(100vh-200px)] overflow-y-auto">
+          <h3 class="font-semibold text-sm mb-3">Report Tree</h3>
+          ${Object.entries(tree).map(([repo, refs]) => `
+            <div class="mb-2">
+              <div class="font-medium text-sm text-gray-700">📁 ${repo}</div>
+              ${Object.entries(refs).map(([ref, scans]) => `
+                <div class="ml-4">
+                  <div class="text-xs text-gray-500 flex items-center gap-1">
+                    📁 ${ref}
+                    ${scans.length >= 2 ? `<button onclick="showRefTrend('${repo}', '${ref}')" class="text-blue-500 hover:text-blue-700 ml-1" title="View trend">📈</button>` : ''}
+                  </div>
+                  ${scans.map((s, si) => `
+                    <div class="ml-4 cursor-pointer hover:text-blue-500 text-xs py-0.5 flex items-center gap-1" onclick="viewReport('${s.id}')">
+                      📄 ${s.id} <span class="text-red-500">${s.summary?.error || 0}e</span> <span class="text-yellow-500">${s.summary?.warning || 0}w</span>
+                      ${si < scans.length - 1 ? (() => {
+                        const prev = scans[si + 1];
+                        const de = (s.summary?.error || 0) - (prev.summary?.error || 0);
+                        const dw = (s.summary?.warning || 0) - (prev.summary?.warning || 0);
+                        if (de === 0 && dw === 0) return '<span class="text-gray-400">—</span>';
+                        return '<span class="' + (de > 0 ? 'text-red-500' : de < 0 ? 'text-green-500' : 'text-gray-400') + '">' + (de > 0 ? '▲' : de < 0 ? '▼' : '') + '</span>';
+                      })() : ''}
+                    </div>
+                  `).join('')}
+                </div>
+              `).join('')}
+            </div>
+          `).join('')}
+          ${Object.keys(tree).length === 0 ? '<p class="text-gray-400 text-xs">No reports yet.</p>' : ''}
+        </div>
+        <div class="flex-1 bg-white rounded-lg shadow p-6" id="report-viewer">
+          <p class="text-gray-400">Select a report from the tree to view details.</p>
+        </div>
+      </div>
+    `);
+  } catch { $p.html('<p class="text-red-500">Failed to load reports.</p>'); }
+}
+
+async function viewReport(id) {
+  // Navigate to reports page if not there
+  if (!window.location.hash.startsWith('#/reports')) {
+    window.location.hash = '#/reports';
+    await new Promise(r => setTimeout(r, 200));
+  }
+
+  const $v = $('#report-viewer');
+  if (!$v.length) { await renderReports(); return viewReport(id); }
+  $v.html('<div class="animate-pulse text-gray-400">Loading report...</div>');
+
+  try {
+    const report = await api('GET', `/reports/${id}`);
+    currentReport = report;
+    const sarif = report.sarif;
+    const runs = sarif?.runs || [];
+
+    // Collect all results
+    let allResults = [];
+    runs.forEach(run => {
+      const engine = run.tool?.driver?.name || 'unknown';
+      (run.results || []).forEach(r => allResults.push({ ...r, _engine: engine }));
+    });
+
+    const counts = { error: 0, warning: 0, note: 0, none: 0 };
+    allResults.forEach(r => counts[r.level || 'none']++);
+
+    const files = new Set(allResults.map(r => r.locations?.[0]?.physicalLocation?.artifactLocation?.uri).filter(Boolean));
+
+    $v.html(`
+      <div class="mb-4">
+        <h3 class="text-lg font-bold">${report.repo} / ${report.ref}</h3>
+        <p class="text-sm text-gray-500">Scan ${report.scan?.id} — ${formatDate(report.scan?.timestamp)}</p>
+        <div class="flex gap-2 mt-2">
+          <a href="${API}/reports/${id}/download?format=sarif" class="text-xs bg-gray-100 px-3 py-1 rounded hover:bg-gray-200">⬇ SARIF</a>
+          <a href="${API}/reports/${id}/download?format=json" class="text-xs bg-gray-100 px-3 py-1 rounded hover:bg-gray-200">⬇ JSON</a>
+          <a href="${API}/reports/${id}/download?format=html" class="text-xs bg-gray-100 px-3 py-1 rounded hover:bg-gray-200">⬇ HTML</a>
+        </div>
+      </div>
+
+      <div class="flex gap-1 border-b mb-4">
+        <button class="tab-btn active px-4 py-2 text-sm" data-tab="overview">Overview</button>
+        <button class="tab-btn px-4 py-2 text-sm" data-tab="security">Security</button>
+        <button class="tab-btn px-4 py-2 text-sm" data-tab="quality">Quality</button>
+        <button class="tab-btn px-4 py-2 text-sm" data-tab="complexity">Complexity</button>
+        <button class="tab-btn px-4 py-2 text-sm" data-tab="owasp10">OWASP Top 10</button>
+        <button class="tab-btn px-4 py-2 text-sm" data-tab="asvs">OWASP ASVS</button>
+      </div>
+      <div id="tab-content"></div>
+    `);
+
+    // Tab switching
+    $v.find('.tab-btn').on('click', function() {
+      $v.find('.tab-btn').removeClass('active');
+      $(this).addClass('active');
+      renderTab($(this).data('tab'), allResults, counts, files);
+    });
+
+    renderTab('overview', allResults, counts, files);
+  } catch { $v.html('<p class="text-red-500">Failed to load report.</p>'); }
+}
+
+function renderTab(tab, allResults, counts, files) {
+  const $tc = $('#tab-content');
+  currentFindings = []; // reset indexed findings store for each tab render
+
+  switch (tab) {
+    case 'overview': renderOverviewTab($tc, allResults, counts, files); break;
+    case 'security': renderFindingsTab($tc, allResults, 'security'); break;
+    case 'quality': renderFindingsTab($tc, allResults, 'quality'); break;
+    case 'complexity': renderComplexityTab($tc, allResults); break;
+    case 'owasp10': renderOwaspTop10Tab($tc, allResults); break;
+    case 'asvs': renderAsvsTab($tc, allResults); break;
+  }
+}
+
+function renderOverviewTab($tc, allResults, counts, files) {
+  $tc.html(`
+    <div class="grid grid-cols-3 md:grid-cols-6 gap-3 mb-6">
+      <div class="bg-red-50 rounded p-3"><div class="text-xs text-gray-500">Errors</div><div class="text-xl font-bold text-red-600">${counts.error}</div></div>
+      <div class="bg-yellow-50 rounded p-3"><div class="text-xs text-gray-500">Warnings</div><div class="text-xl font-bold text-yellow-600">${counts.warning}</div></div>
+      <div class="bg-blue-50 rounded p-3"><div class="text-xs text-gray-500">Notes</div><div class="text-xl font-bold text-blue-600">${counts.note}</div></div>
+      <div class="bg-gray-50 rounded p-3"><div class="text-xs text-gray-500">Files</div><div class="text-xl font-bold">${files.size}</div></div>
+      <div class="bg-gray-50 rounded p-3"><div class="text-xs text-gray-500">Engines</div><div class="text-xl font-bold">${currentReport?.sarif?.runs?.length || 0}</div></div>
+      <div class="bg-gray-50 rounded p-3"><div class="text-xs text-gray-500">Duration</div><div class="text-xl font-bold">${currentReport?.scan?.durationMs ? Math.round(currentReport.scan.durationMs / 1000) + 's' : '—'}</div></div>
+    </div>
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+      <div><canvas id="rpt-severity"></canvas></div>
+      <div><canvas id="rpt-category"></canvas></div>
+    </div>
+  `);
+
+  destroyChart('rpt-severity');
+  charts['rpt-severity'] = new Chart($('#rpt-severity'), {
+    type: 'doughnut',
+    data: { labels: ['Error','Warning','Note','None'], datasets: [{ data: [counts.error, counts.warning, counts.note, counts.none || 0], backgroundColor: ['#ef4444','#eab308','#3b82f6','#9ca3af'] }] },
+    options: { responsive: true, plugins: { legend: { position: 'bottom' } } }
+  });
+
+  const catCounts = {};
+  allResults.forEach(r => { const cat = r.properties?.category || 'other'; catCounts[cat] = (catCounts[cat] || 0) + 1; });
+  destroyChart('rpt-category');
+  charts['rpt-category'] = new Chart($('#rpt-category'), {
+    type: 'bar',
+    data: { labels: Object.keys(catCounts), datasets: [{ label: 'Findings', data: Object.values(catCounts), backgroundColor: ['#3b82f6','#ef4444','#eab308','#10b981','#8b5cf6'] }] },
+    options: { responsive: true, plugins: { legend: { display: false } } }
+  });
+}
+
+function findingRow(f) {
+  const idx = currentFindings.length;
+  currentFindings.push(f);
+  const loc = f.locations?.[0]?.physicalLocation;
+  const file = loc?.artifactLocation?.uri || '—';
+  const line = loc?.region?.startLine || '—';
+  const fileDisplay = file !== '—' ? file.split('/').pop() : '—';
+  const rowClass = f.level === 'error' ? 'bg-red-50' : f.level === 'warning' ? 'bg-yellow-50' : f.level === 'note' ? 'bg-blue-50' : '';
+  return `<tr class="border-b hover:bg-gray-100 cursor-pointer ${rowClass}" onclick="showFindingDetail(currentFindings[${idx}])">
+    <td class="py-1.5 px-2">${severityBadge(f.level)}</td>
+    <td class="py-1.5 px-2 text-xs">${f._engine || f.properties?.engine || '—'}</td>
+    <td class="py-1.5 px-2 font-mono text-xs" title="${escapeHtml(file)}">${escapeHtml(fileDisplay)}</td>
+    <td class="py-1.5 px-2 text-xs text-blue-600 font-mono">${line !== '—' ? '<span class="underline">' + line + '</span>' : '—'}</td>
+    <td class="py-1.5 px-2 text-xs text-gray-700 max-w-xs truncate" title="${escapeHtml(f.message?.text || '')}">${escapeHtml(f.message?.text || '—')}</td>
+  </tr>`;
+}
+
+function renderFindingsTab($tc, allResults, category) {
+  const filtered = allResults.filter(r => (r.properties?.category || 'other') === category);
+  const groups = {};
+  filtered.forEach(r => {
+    const type = r.properties?.codeSmellType || r.ruleId || 'other';
+    if (!groups[type]) groups[type] = [];
+    groups[type].push(r);
+  });
+
+  let html = '';
+  for (const [type, findings] of Object.entries(groups)) {
+    html += `
+      <div class="mb-4">
+        <button onclick="$(this).next().toggle();$(this).find('.arrow').toggleClass('rotate-90')" class="flex items-center gap-2 font-medium text-sm w-full text-left py-2 hover:text-blue-500">
+          <span class="arrow transition-transform">▶</span> ${escapeHtml(type)} <span class="bg-gray-100 text-gray-600 px-2 py-0.5 rounded-full text-xs">${findings.length}</span>
+        </button>
+        <div class="hidden">
+          <table class="w-full text-xs">
+            <thead><tr class="border-b bg-gray-50"><th class="py-1.5 px-2 text-left">Sev</th><th class="py-1.5 px-2 text-left">Engine</th><th class="py-1.5 px-2 text-left">File</th><th class="py-1.5 px-2 text-left">Line</th><th class="py-1.5 px-2 text-left">Message</th></tr></thead>
+            <tbody>${findings.map(f => findingRow(f)).join('')}</tbody>
+          </table>
+        </div>
+      </div>`;
+  }
+
+  $tc.html(html || '<p class="text-gray-400">No findings in this category.</p>');
+}
+
+function renderComplexityTab($tc, allResults) {
+  const complexityResults = allResults.filter(r => r.properties?.category === 'complexity' || r._engine === 'lizard');
+
+  const rows = complexityResults.map(r => {
+    const idx = currentFindings.length;
+    currentFindings.push(r);
+    const loc = r.locations?.[0]?.physicalLocation;
+    const file = loc?.artifactLocation?.uri || '—';
+    const line = loc?.region?.startLine || '—';
+    const rowClass = r.level === 'error' ? 'bg-red-50' : r.level === 'warning' ? 'bg-yellow-50' : '';
+    return `<tr class="border-b hover:bg-gray-100 cursor-pointer ${rowClass}" onclick="showFindingDetail(currentFindings[${idx}])">
+      <td class="py-1.5 px-2 font-mono text-xs">${escapeHtml(r.properties?.functionName || '—')}</td>
+      <td class="py-1.5 px-2 font-mono text-xs" title="${escapeHtml(file)}">${escapeHtml(file.split('/').pop())}</td>
+      <td class="py-1.5 px-2 text-xs text-blue-600 font-mono underline">${line}</td>
+      <td class="py-1.5 px-2 text-xs">${r.properties?.ccn || '—'}</td>
+      <td class="py-1.5 px-2 text-xs">${r.properties?.functionLength || '—'}</td>
+      <td class="py-1.5 px-2">${severityBadge(r.level)}</td>
+    </tr>`;
+  }).join('');
+
+  $tc.html(`
+    <div class="mb-6"><canvas id="rpt-complexity-scatter"></canvas></div>
+    <table class="w-full text-xs">
+      <thead><tr class="border-b bg-gray-50"><th class="py-1.5 px-2 text-left">Function</th><th class="py-1.5 px-2 text-left">File</th><th class="py-1.5 px-2 text-left">Line</th><th class="py-1.5 px-2 text-left">CCN</th><th class="py-1.5 px-2 text-left">Length</th><th class="py-1.5 px-2 text-left">Severity</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+  `);
+
+  const scatterData = complexityResults.map(r => ({
+    x: r.properties?.ccn || 0, y: r.properties?.functionLength || 0,
+    backgroundColor: r.level === 'error' ? '#ef4444' : r.level === 'warning' ? '#eab308' : '#3b82f6',
+  }));
+  destroyChart('rpt-complexity-scatter');
+  charts['rpt-complexity-scatter'] = new Chart($('#rpt-complexity-scatter'), {
+    type: 'scatter',
+    data: { datasets: [{ label: 'Functions', data: scatterData, pointBackgroundColor: scatterData.map(d => d.backgroundColor) }] },
+    options: { responsive: true, scales: { x: { title: { display: true, text: 'Cyclomatic Complexity' } }, y: { title: { display: true, text: 'Function Length' } } } }
+  });
+}
+
+function renderOwaspTop10Tab($tc, allResults) {
+  const owaspGroups = {};
+  allResults.forEach(r => {
+    const owasp = r.properties?.owaspTop10;
+    if (owasp) {
+      if (!owaspGroups[owasp]) owaspGroups[owasp] = [];
+      owaspGroups[owasp].push(r);
+    }
+  });
+
+  const top10 = window.OWASP_TOP10 || {};
+  const labels = Object.keys(top10);
+  const data = labels.map(id => (owaspGroups[id] || []).length);
+  const colors = labels.map(id => top10[id]?.color || '#6b7280');
+
+  let categorySections = labels.map(id => {
+    const findings = owaspGroups[id] || [];
+    if (findings.length === 0) return `
+      <tr class="border-b"><td class="py-2 px-2 font-mono text-xs">${id}</td><td class="py-2 px-2 text-sm">${top10[id]?.name || id}</td><td class="py-2 px-2 text-gray-400">0</td></tr>`;
+    return `
+      <tr class="border-b cursor-pointer hover:bg-gray-50" onclick="$(this).next().toggle()">
+        <td class="py-2 px-2 font-mono text-xs">${id}</td>
+        <td class="py-2 px-2 text-sm">${top10[id]?.name || id}<div class="text-xs text-gray-400 mt-0.5">${top10[id]?.description || ''}</div></td>
+        <td class="py-2 px-2 font-bold text-red-600">${findings.length} ▼</td>
+      </tr>
+      <tr class="hidden"><td colspan="3" class="p-0">
+        <table class="w-full text-xs bg-gray-50">
+          <thead><tr class="border-b bg-gray-100"><th class="py-1 px-3 text-left">Sev</th><th class="py-1 px-3 text-left">Engine</th><th class="py-1 px-3 text-left">File</th><th class="py-1 px-3 text-left">Line</th><th class="py-1 px-3 text-left">Rule</th><th class="py-1 px-3 text-left">CWE</th><th class="py-1 px-3 text-left">Message</th></tr></thead>
+          <tbody>${findings.map(f => {
+            const idx = currentFindings.length;
+            currentFindings.push(f);
+            const loc = f.locations?.[0]?.physicalLocation;
+            const file = loc?.artifactLocation?.uri || '—';
+            const line = loc?.region?.startLine || '—';
+            return `<tr class="border-b hover:bg-gray-200 cursor-pointer" onclick="showFindingDetail(currentFindings[${idx}])">
+              <td class="py-1 px-3">${severityBadge(f.level)}</td>
+              <td class="py-1 px-3">${f._engine || '—'}</td>
+              <td class="py-1 px-3 font-mono" title="${escapeHtml(file)}">${escapeHtml(file.split('/').pop())}</td>
+              <td class="py-1 px-3 font-mono text-blue-600 underline">${line}</td>
+              <td class="py-1 px-3 font-mono">${escapeHtml(f.ruleId || '—')}</td>
+              <td class="py-1 px-3">${f.properties?.cwe || '—'}</td>
+              <td class="py-1 px-3 max-w-xs truncate" title="${escapeHtml(f.message?.text || '')}">${escapeHtml(f.message?.text || '—')}</td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table>
+      </td></tr>`;
+  }).join('');
+
+  $tc.html(`
+    <div class="mb-6"><canvas id="rpt-owasp10"></canvas></div>
+    <table class="w-full text-sm">
+      <thead><tr class="border-b bg-gray-50"><th class="py-2 px-2 text-left">ID</th><th class="py-2 px-2 text-left">Category</th><th class="py-2 px-2 text-left">Findings</th></tr></thead>
+      <tbody>${categorySections}</tbody>
+    </table>
+  `);
+
+  destroyChart('rpt-owasp10');
+  charts['rpt-owasp10'] = new Chart($('#rpt-owasp10'), {
+    type: 'bar',
+    data: { labels: labels.map(id => `${id}`), datasets: [{ label: 'Findings', data, backgroundColor: colors }] },
+    options: { indexAxis: 'y', responsive: true, plugins: { legend: { display: false } } }
+  });
+}
+
+function renderAsvsTab($tc, allResults) {
+  const asvsGroups = {};
+  allResults.forEach(r => {
+    const asvs = r.properties?.owaspAsvs;
+    if (asvs) {
+      if (!asvsGroups[asvs]) asvsGroups[asvs] = [];
+      asvsGroups[asvs].push(r);
+    }
+  });
+
+  const asvsMap = window.OWASP_ASVS || {};
+  const chapters = Object.keys(asvsMap);
+  const data = chapters.map(id => (asvsGroups[id] || []).length);
+
+  let chapterSections = chapters.map((id, i) => {
+    const findings = asvsGroups[id] || [];
+    const count = findings.length;
+    const status = count > 0
+      ? `<span class="text-red-500 font-medium">${count} Findings</span>`
+      : '<span class="text-gray-400">Not Assessed</span>';
+
+    if (count === 0) return `
+      <tr class="border-b"><td class="py-2 px-2 font-mono text-xs">${id}</td><td class="py-2 px-2 text-sm">${asvsMap[id]?.name || id}</td><td class="py-2 px-2 text-gray-400">0</td><td class="py-2 px-2">${status}</td></tr>`;
+
+    return `
+      <tr class="border-b cursor-pointer hover:bg-gray-50" onclick="$(this).next().toggle()">
+        <td class="py-2 px-2 font-mono text-xs">${id}</td>
+        <td class="py-2 px-2 text-sm">${asvsMap[id]?.name || id}</td>
+        <td class="py-2 px-2 font-bold text-red-600">${count} ▼</td>
+        <td class="py-2 px-2">${status}</td>
+      </tr>
+      <tr class="hidden"><td colspan="4" class="p-0">
+        <table class="w-full text-xs bg-gray-50">
+          <thead><tr class="border-b bg-gray-100"><th class="py-1 px-3 text-left">Sev</th><th class="py-1 px-3 text-left">Engine</th><th class="py-1 px-3 text-left">File</th><th class="py-1 px-3 text-left">Line</th><th class="py-1 px-3 text-left">Rule</th><th class="py-1 px-3 text-left">CWE</th><th class="py-1 px-3 text-left">Message</th></tr></thead>
+          <tbody>${findings.map(f => {
+            const idx = currentFindings.length;
+            currentFindings.push(f);
+            const loc = f.locations?.[0]?.physicalLocation;
+            const file = loc?.artifactLocation?.uri || '—';
+            const line = loc?.region?.startLine || '—';
+            return `<tr class="border-b hover:bg-gray-200 cursor-pointer" onclick="showFindingDetail(currentFindings[${idx}])">
+              <td class="py-1 px-3">${severityBadge(f.level)}</td>
+              <td class="py-1 px-3">${f._engine || '—'}</td>
+              <td class="py-1 px-3 font-mono" title="${escapeHtml(file)}">${escapeHtml(file.split('/').pop())}</td>
+              <td class="py-1 px-3 font-mono text-blue-600 underline">${line}</td>
+              <td class="py-1 px-3 font-mono">${escapeHtml(f.ruleId || '—')}</td>
+              <td class="py-1 px-3">${f.properties?.cwe || '—'}</td>
+              <td class="py-1 px-3 max-w-xs truncate" title="${escapeHtml(f.message?.text || '')}">${escapeHtml(f.message?.text || '—')}</td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table>
+      </td></tr>`;
+  }).join('');
+
+  $tc.html(`
+    <div class="mb-6"><canvas id="rpt-asvs"></canvas></div>
+    <table class="w-full text-sm">
+      <thead><tr class="border-b bg-gray-50"><th class="py-2 px-2 text-left">Chapter</th><th class="py-2 px-2 text-left">Title</th><th class="py-2 px-2 text-left">Findings</th><th class="py-2 px-2 text-left">Status</th></tr></thead>
+      <tbody>${chapterSections}</tbody>
+    </table>
+  `);
+
+  destroyChart('rpt-asvs');
+  charts['rpt-asvs'] = new Chart($('#rpt-asvs'), {
+    type: 'bar',
+    data: { labels: chapters, datasets: [{ label: 'Findings', data, backgroundColor: '#3b82f6' }] },
+    options: { responsive: true, plugins: { legend: { display: false } } }
+  });
+}
+
+// ── Finding Detail Panel ──
+function showFindingDetail(finding) {
+  const loc = finding.locations?.[0]?.physicalLocation;
+  const file = loc?.artifactLocation?.uri || '—';
+  const line = loc?.region?.startLine || 1;
+  const col = loc?.region?.startColumn || 1;
+  const safeRuleId = escapeHtml(finding.ruleId || '—');
+  const safeFile = escapeHtml(file);
+  const safeMessage = escapeHtml(finding.message?.text || '');
+  const owaspName = finding.properties?.owaspTop10 ? (window.OWASP_TOP10?.[finding.properties.owaspTop10]?.name || '') : '';
+  const asvsName = finding.properties?.owaspAsvs ? (window.OWASP_ASVS?.[finding.properties.owaspAsvs]?.name || '') : '';
+
+  let html = `
+    <div class="mb-5">
+      <div class="flex flex-wrap gap-2 mb-3">
+        ${severityBadge(finding.level)}
+        <span class="bg-gray-100 text-gray-700 px-2 py-0.5 rounded text-xs">${finding._engine || finding.properties?.engine || '—'}</span>
+        <span class="bg-gray-100 text-gray-700 px-2 py-0.5 rounded text-xs">${finding.properties?.category || '—'}</span>
+        ${finding.properties?.owaspTop10 ? `<span class="bg-orange-100 text-orange-700 px-2 py-0.5 rounded text-xs" title="${escapeHtml(owaspName)}">${finding.properties.owaspTop10}</span>` : ''}
+        ${finding.properties?.owaspAsvs ? `<span class="bg-purple-100 text-purple-700 px-2 py-0.5 rounded text-xs" title="${escapeHtml(asvsName)}">${finding.properties.owaspAsvs}</span>` : ''}
+        ${finding.properties?.cwe ? `<span class="bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded text-xs">${finding.properties.cwe}</span>` : ''}
+      </div>
+      <div class="font-mono text-sm font-bold">${safeRuleId}</div>
+      <p class="text-sm mt-2 text-gray-700">${safeMessage}</p>
+    </div>
+
+    <div class="mb-5">
+      <h4 class="text-xs font-semibold text-gray-500 uppercase mb-2">Location</h4>
+      <table class="text-xs w-full">
+        <tr><td class="py-1 pr-3 text-gray-500 w-16">File</td><td class="py-1 font-mono">${safeFile}</td></tr>
+        <tr><td class="py-1 pr-3 text-gray-500">Line</td><td class="py-1 font-mono">${line}:${col}</td></tr>
+        ${finding.properties?.functionName ? `<tr><td class="py-1 pr-3 text-gray-500">Function</td><td class="py-1 font-mono">${escapeHtml(finding.properties.functionName)}</td></tr>` : ''}
+        ${finding.properties?.ccn ? `<tr><td class="py-1 pr-3 text-gray-500">CCN</td><td class="py-1">${finding.properties.ccn}</td></tr>` : ''}
+      </table>
+    </div>
+
+    <div class="mb-5">
+      <h4 class="text-xs font-semibold text-gray-500 uppercase mb-2">Source Code</h4>
+      <div id="code-viewer" class="bg-gray-900 rounded p-3 text-sm overflow-x-auto">
+        <div class="text-gray-400 text-xs">Loading source...</div>
+      </div>
+    </div>
+
+    <div class="mb-4">
+      <h4 class="text-xs font-semibold text-gray-500 uppercase mb-2">Research &amp; References</h4>
+      <div class="flex flex-wrap gap-2">
+        <a href="https://www.google.com/search?q=${encodeURIComponent((finding.ruleId || '') + ' vulnerability fix ' + (finding.properties?.cwe || ''))}"
+           target="_blank" class="inline-flex items-center gap-1 bg-white border border-gray-300 text-gray-700 px-3 py-1.5 rounded text-xs hover:bg-gray-50">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0016 9.5 6.5 6.5 0 109.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+          Google Search
+        </a>
+        ${finding.properties?.cwe ? `<a href="https://cwe.mitre.org/data/definitions/${finding.properties.cwe.replace('CWE-','')}.html"
+           target="_blank" class="inline-flex items-center gap-1 bg-white border border-gray-300 text-gray-700 px-3 py-1.5 rounded text-xs hover:bg-gray-50">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
+          CWE Details
+        </a>` : ''}
+        ${finding.properties?.owaspTop10 ? `<a href="https://www.google.com/search?q=${encodeURIComponent('OWASP ' + finding.properties.owaspTop10 + ' prevention cheat sheet')}"
+           target="_blank" class="inline-flex items-center gap-1 bg-orange-50 border border-orange-200 text-orange-700 px-3 py-1.5 rounded text-xs hover:bg-orange-100">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>
+          OWASP Guide
+        </a>` : ''}
+        <a href="https://stackoverflow.com/search?q=${encodeURIComponent((finding.ruleId || '') + ' ' + (finding.properties?.cwe || ''))}"
+           target="_blank" class="inline-flex items-center gap-1 bg-white border border-gray-300 text-gray-700 px-3 py-1.5 rounded text-xs hover:bg-gray-50">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor"><path d="M17.36 20.2V14.82h1.79V22H3v-7.18h1.8v5.38h12.56zM6.77 14.32l.37-1.76 8.79 1.85-.37 1.76-8.79-1.85zm1.16-4.21l.76-1.61 8.14 3.78-.76 1.62-8.14-3.79zm2.26-3.99l1.15-1.38 6.9 5.76-1.15 1.37-6.9-5.75zM14.64 2l-1.43 1.07 5.37 7.24 1.43-1.06L14.64 2z"/></svg>
+          StackOverflow
+        </a>
+      </div>
+    </div>
+
+    <div class="mb-4">
+      <h4 class="text-xs font-semibold text-gray-500 uppercase mb-2">Ask AI</h4>
+      <div class="flex flex-wrap gap-2">
+        <a href="https://claude.ai/new?q=${encodeURIComponent('How to fix ' + (finding.ruleId || 'this vulnerability') + ' in ' + (file || 'my code') + '. ' + (finding.message?.text || '') + (finding.properties?.cwe ? ' (' + finding.properties.cwe + ')' : ''))}"
+           target="_blank" class="inline-flex items-center gap-1 bg-amber-50 border border-amber-200 text-amber-800 px-3 py-1.5 rounded text-xs hover:bg-amber-100">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 110 20 10 10 0 010-20zm1 14h-2v-2h2v2zm0-4h-2V7h2v5z"/></svg>
+          Ask Claude
+        </a>
+        <a href="https://chatgpt.com/?q=${encodeURIComponent('How to fix ' + (finding.ruleId || 'this vulnerability') + ': ' + (finding.message?.text || '') + (finding.properties?.cwe ? ' (' + finding.properties.cwe + ')' : ''))}"
+           target="_blank" class="inline-flex items-center gap-1 bg-green-50 border border-green-200 text-green-800 px-3 py-1.5 rounded text-xs hover:bg-green-100">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 110 20 10 10 0 010-20zm1 14h-2v-2h2v2zm0-4h-2V7h2v5z"/></svg>
+          Ask ChatGPT
+        </a>
+        <a href="https://www.google.com/search?q=${encodeURIComponent('how to fix ' + (finding.ruleId || '') + ' ' + (finding.message?.text || '').substring(0, 80))}"
+           target="_blank" class="inline-flex items-center gap-1 bg-blue-50 border border-blue-200 text-blue-700 px-3 py-1.5 rounded text-xs hover:bg-blue-100">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0016 9.5 6.5 6.5 0 109.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+          Google "How to Fix"
+        </a>
+      </div>
+    </div>
+
+    <div class="mb-4" id="ai-section">
+      <h4 class="text-xs font-semibold text-gray-500 uppercase mb-2">AI Recommendation (Built-in)</h4>
+      <button onclick="generateAiFix('${safeRuleId}', '${safeFile}', ${line})" class="bg-blue-500 text-white px-3 py-1.5 rounded text-sm hover:bg-blue-600" id="ai-gen-btn">Generate Fix</button>
+      <div id="ai-result" class="mt-3"></div>
+    </div>
+  `;
+
+  $('#detail-content').html(html);
+  $('#detail-panel').removeClass('closed').addClass('open');
+  $('#detail-overlay').removeClass('hidden');
+
+  // Load source code with wider context (±5 lines)
+  if (file !== '—' && currentReport) {
+    const repoName = currentReport.repo;
+    fetch(`/workspace/${repoName}/${file}`)
+      .then(r => r.ok ? r.text() : Promise.reject('Source not available'))
+      .then(text => {
+        const allLines = text.split('\n');
+        const start = Math.max(0, line - 6);
+        const end = Math.min(allLines.length, line + 5);
+        const snippet = allLines.slice(start, end).map((l, i) => {
+          const lineNum = start + i + 1;
+          const isTarget = lineNum === line;
+          const prefix = String(lineNum).padStart(4) + ' ';
+          const cls = isTarget ? 'bg-red-900/40 border-l-3 border-red-500 font-bold' : 'border-l-3 border-transparent';
+          return `<div class="${cls} px-2">${prefix}${escapeHtml(l)}</div>`;
+        }).join('');
+        $('#code-viewer').html(`<pre class="text-green-300 text-xs leading-5">${snippet}</pre>`);
+      })
+      .catch(() => {
+        $('#code-viewer').html('<div class="text-gray-400 text-xs italic">Source code not available — the workspace may not contain this file.</div>');
+      });
+  } else {
+    $('#code-viewer').html('<div class="text-gray-400 text-xs italic">No file path available for this finding.</div>');
+  }
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function closeDetailPanel() {
+  $('#detail-panel').removeClass('open').addClass('closed');
+  $('#detail-overlay').addClass('hidden');
+}
+
+async function generateAiFix(ruleId, file, line) {
+  const cacheKey = `${ruleId}:${file}:${line}`;
+  if (aiCache.has(cacheKey)) {
+    $('#ai-result').html(aiCache.get(cacheKey));
+    return;
+  }
+
+  $('#ai-gen-btn').prop('disabled', true).text('Generating...');
+  $('#ai-result').html('<div class="text-gray-400 text-sm">Analyzing code...</div>');
+
+  try {
+    // This would call Claude API through our backend
+    // For now show a placeholder
+    const result = '<div class="bg-blue-50 rounded p-3 text-sm"><p class="font-medium">AI analysis requires a Claude API key.</p><p class="text-gray-500 mt-1">Configure your CLAUDE_API_KEY in Settings to enable AI-powered fix recommendations.</p></div>';
+    $('#ai-result').html(result);
+    aiCache.set(cacheKey, result);
+  } catch (err) {
+    $('#ai-result').html(`<div class="text-red-500 text-sm">Failed: ${err.message}</div>`);
+  } finally {
+    $('#ai-gen-btn').prop('disabled', false).text('Generate Fix');
+  }
+}
+
+// ── Page: Settings ──
+async function renderSettings() {
+  const $p = $('#page-content').html('<div class="animate-pulse text-gray-400">Loading...</div>');
+  try {
+    const config = await api('GET', '/config');
+    $p.html(`
+      <h2 class="text-2xl font-bold mb-6">Settings</h2>
+
+      <div class="bg-white rounded-lg shadow p-6 mb-6">
+        <h3 class="font-semibold mb-4">Engines</h3>
+        <div class="grid grid-cols-2 gap-4 text-sm">
+          <label class="flex items-center gap-2"><input type="checkbox" id="eng-horusec" checked> Horusec (Security Scanner)</label>
+          <label class="flex items-center gap-2"><input type="checkbox" id="eng-eslint" checked> ESLint (JS/TS Linter)</label>
+          <label class="flex items-center gap-2"><input type="checkbox" id="eng-lizard" checked> lizard (Complexity)</label>
+          <label class="flex items-center gap-2"><input type="checkbox" id="eng-roslyn" checked> Roslyn (C# Analyzer)</label>
+        </div>
+        <div class="mt-4">
+          <label class="text-xs text-gray-500">Max Concurrent Engines</label>
+          <input id="set-max-engines" type="number" value="${config.MAX_CONCURRENT_ENGINES || 4}" class="border rounded px-3 py-1.5 w-24 text-sm">
+        </div>
+        <button onclick="saveEngineSettings()" class="mt-4 bg-blue-500 text-white px-4 py-2 rounded text-sm">Save</button>
+      </div>
+
+      <div class="bg-white rounded-lg shadow p-6 mb-6">
+        <h3 class="font-semibold mb-4">Scan Retention</h3>
+        <p class="text-xs text-gray-500 mb-3">Maximum number of scan results to keep per branch/tag. Oldest scans beyond this limit are automatically deleted after each new scan.</p>
+        <div class="flex items-center gap-3">
+          <label class="text-xs text-gray-500">Max scans per ref</label>
+          <input id="set-retention" type="number" min="1" max="100" value="${config.SCAN_RETENTION || 10}" class="border rounded px-3 py-1.5 w-24 text-sm">
+        </div>
+        <button onclick="saveRetention()" class="mt-4 bg-blue-500 text-white px-4 py-2 rounded text-sm">Save</button>
+      </div>
+
+      <div class="bg-white rounded-lg shadow p-6 mb-6">
+        <h3 class="font-semibold mb-4">AI / Claude API</h3>
+        <div class="mb-3">
+          <label class="text-xs text-gray-500">Claude API Key</label>
+          <input id="set-claude-key" type="password" value="" placeholder="${config.CLAUDE_API_KEY || 'Not configured'}" class="w-full border rounded px-3 py-2 text-sm">
+        </div>
+        <button onclick="saveClaudeKey()" class="bg-blue-500 text-white px-4 py-2 rounded text-sm">Save Key</button>
+      </div>
+
+      <div class="bg-white rounded-lg shadow p-6 mb-6">
+        <h3 class="font-semibold mb-4">API Access</h3>
+        <div class="text-sm text-gray-600 mb-2">Base URL: <code class="bg-gray-100 px-2 py-0.5 rounded">/api</code> or <code class="bg-gray-100 px-2 py-0.5 rounded">http://localhost:3031</code></div>
+        <div class="text-sm text-gray-600 mb-3">Example: <code class="bg-gray-100 px-2 py-0.5 rounded text-xs">curl -H "X-API-Key: YOUR_KEY" http://localhost:3031/api/health</code></div>
+        <div class="mb-3">
+          <label class="text-xs text-gray-500">API Key</label>
+          <input id="set-api-key" type="password" value="" placeholder="${config.API_KEY || 'Not set (auth disabled)'}" class="w-full border rounded px-3 py-2 text-sm">
+        </div>
+        <button onclick="saveApiKey()" class="bg-blue-500 text-white px-4 py-2 rounded text-sm">Save API Key</button>
+      </div>
+
+      <div class="bg-white rounded-lg shadow p-6 border border-red-200">
+        <h3 class="font-semibold text-red-600 mb-4">Danger Zone</h3>
+        <div class="flex gap-3">
+          <button onclick="clearHistory()" class="bg-red-50 text-red-600 px-4 py-2 rounded text-sm hover:bg-red-100 border border-red-200">Clear All Scan History</button>
+          <button onclick="resetConfig()" class="bg-red-50 text-red-600 px-4 py-2 rounded text-sm hover:bg-red-100 border border-red-200">Reset All Config</button>
+        </div>
+      </div>
+    `);
+  } catch { $p.html('<p class="text-red-500">Failed to load settings.</p>'); }
+}
+
+async function saveEngineSettings() {
+  const engines = [];
+  if ($('#eng-horusec').is(':checked')) engines.push('horusec');
+  if ($('#eng-eslint').is(':checked')) engines.push('eslint');
+  if ($('#eng-lizard').is(':checked')) engines.push('lizard');
+  if ($('#eng-roslyn').is(':checked')) engines.push('roslyn');
+  await api('PUT', '/config', { DEFAULT_ENGINES: engines.join(','), MAX_CONCURRENT_ENGINES: parseInt($('#set-max-engines').val()) || 4 });
+  toast('Engine settings saved!', 'success');
+}
+
+async function saveRetention() {
+  const val = parseInt($('#set-retention').val()) || 10;
+  await api('PUT', '/config', { SCAN_RETENTION: val });
+  toast('Scan retention saved!', 'success');
+}
+
+async function saveClaudeKey() {
+  const key = $('#set-claude-key').val();
+  if (!key) return;
+  await api('PUT', '/config', { CLAUDE_API_KEY: key });
+  toast('Claude API key saved!', 'success');
+}
+
+async function saveApiKey() {
+  const key = $('#set-api-key').val();
+  await api('PUT', '/config', { API_KEY: key });
+  toast('API key saved!', 'success');
+}
+
+async function clearHistory() {
+  if (!confirm('Delete all scan history? This cannot be undone.')) return;
+  // Delete all reports
+  const reports = await api('GET', '/reports');
+  for (const r of reports) { await api('DELETE', `/reports/${r.id}`); }
+  toast('Scan history cleared.', 'success');
+}
+
+async function resetConfig() {
+  if (!confirm('Reset all configuration to defaults? This cannot be undone.')) return;
+  await api('PUT', '/config', {
+    CLAUDE_API_KEY: '', DEFAULT_ENGINES: 'horusec,eslint,lizard,roslyn',
+    MAX_CONCURRENT_ENGINES: 4, SCAN_RETENTION: 10, API_KEY: '',
+  });
+  toast('Config reset.', 'success');
+  renderSettings();
+}
+
+// ── Ref Trend View ──
+async function showRefTrend(repo, ref) {
+  const $v = $('#report-viewer');
+  if (!$v.length) return;
+  $v.html('<div class="animate-pulse text-gray-400">Loading trend data...</div>');
+
+  try {
+    const scans = await api('GET', `/scans?name=${encodeURIComponent(repo)}&ref=${encodeURIComponent(ref)}&limit=50`);
+    if (scans.length < 2) { $v.html('<p class="text-gray-400">Need at least 2 scans to show trends.</p>'); return; }
+
+    // Sort oldest first for chart
+    const sorted = [...scans].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+    const latest = sorted[sorted.length - 1];
+    const prev = sorted[sorted.length - 2];
+    const de = (latest.summary?.error || 0) - (prev.summary?.error || 0);
+    const dw = (latest.summary?.warning || 0) - (prev.summary?.warning || 0);
+    const dn = (latest.summary?.note || 0) - (prev.summary?.note || 0);
+
+    const deltaColor = (v) => v > 0 ? 'text-red-600' : v < 0 ? 'text-green-600' : 'text-gray-400';
+    const deltaIcon = (v) => v > 0 ? '▲ +' + v : v < 0 ? '▼ ' + v : '—';
+
+    $v.html(`
+      <div class="mb-4">
+        <h3 class="text-lg font-bold">${repo} / ${ref} — Scan Trend</h3>
+        <p class="text-sm text-gray-500">${scans.length} scans</p>
+      </div>
+
+      <div class="grid grid-cols-3 gap-4 mb-6">
+        <div class="bg-red-50 rounded-lg p-4 text-center">
+          <div class="text-2xl font-bold text-red-600">${latest.summary?.error || 0}</div>
+          <div class="text-xs text-gray-500">Errors</div>
+          <div class="text-sm font-medium ${deltaColor(de)}">${deltaIcon(de)}</div>
+        </div>
+        <div class="bg-yellow-50 rounded-lg p-4 text-center">
+          <div class="text-2xl font-bold text-yellow-600">${latest.summary?.warning || 0}</div>
+          <div class="text-xs text-gray-500">Warnings</div>
+          <div class="text-sm font-medium ${deltaColor(dw)}">${deltaIcon(dw)}</div>
+        </div>
+        <div class="bg-blue-50 rounded-lg p-4 text-center">
+          <div class="text-2xl font-bold text-blue-600">${latest.summary?.note || 0}</div>
+          <div class="text-xs text-gray-500">Notes</div>
+          <div class="text-sm font-medium ${deltaColor(dn)}">${deltaIcon(dn)}</div>
+        </div>
+      </div>
+
+      <div class="mb-6"><canvas id="trend-chart" height="120"></canvas></div>
+
+      <h4 class="font-semibold text-sm mb-3">Scan History</h4>
+      <table class="w-full text-xs">
+        <thead><tr class="border-b bg-gray-50">
+          <th class="py-2 px-2 text-left">Date</th>
+          <th class="py-2 px-2 text-left">Scan ID</th>
+          <th class="py-2 px-2 text-right">Errors</th>
+          <th class="py-2 px-2 text-right">Warnings</th>
+          <th class="py-2 px-2 text-right">Notes</th>
+          <th class="py-2 px-2 text-right">Delta</th>
+          <th class="py-2 px-2 text-left">Actions</th>
+        </tr></thead>
+        <tbody>
+          ${[...scans].map((s, i) => {
+            const prevScan = scans[i + 1];
+            const eDelta = prevScan ? (s.summary?.error || 0) - (prevScan.summary?.error || 0) : 0;
+            const wDelta = prevScan ? (s.summary?.warning || 0) - (prevScan.summary?.warning || 0) : 0;
+            return `<tr class="border-b hover:bg-gray-50">
+              <td class="py-2 px-2">${formatDate(s.timestamp)}</td>
+              <td class="py-2 px-2 font-mono cursor-pointer text-blue-500 hover:underline" onclick="viewReport('${s.scanId}')">${s.scanId}</td>
+              <td class="py-2 px-2 text-right">${s.summary?.error || 0}</td>
+              <td class="py-2 px-2 text-right">${s.summary?.warning || 0}</td>
+              <td class="py-2 px-2 text-right">${s.summary?.note || 0}</td>
+              <td class="py-2 px-2 text-right">
+                ${prevScan ? `<span class="${deltaColor(eDelta)}">${eDelta > 0 ? '+' : ''}${eDelta}E</span> <span class="${deltaColor(wDelta)}">${wDelta > 0 ? '+' : ''}${wDelta}W</span>` : '<span class="text-gray-400">—</span>'}
+              </td>
+              <td class="py-2 px-2">
+                ${prevScan ? `<button onclick="compareScanIds('${prevScan.scanId}', '${s.scanId}')" class="text-blue-500 hover:text-blue-700 text-xs">Compare</button>` : ''}
+              </td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+    `);
+
+    // Render trend chart
+    destroyChart('trend-chart');
+    charts['trend-chart'] = new Chart($('#trend-chart'), {
+      type: 'line',
+      data: {
+        labels: sorted.map(s => new Date(s.timestamp).toLocaleDateString()),
+        datasets: [
+          { label: 'Errors', data: sorted.map(s => s.summary?.error || 0), borderColor: '#ef4444', backgroundColor: 'rgba(239,68,68,0.1)', fill: true, tension: 0.3 },
+          { label: 'Warnings', data: sorted.map(s => s.summary?.warning || 0), borderColor: '#eab308', backgroundColor: 'rgba(234,179,8,0.1)', fill: true, tension: 0.3 },
+          { label: 'Notes', data: sorted.map(s => s.summary?.note || 0), borderColor: '#3b82f6', backgroundColor: 'rgba(59,130,246,0.1)', fill: true, tension: 0.3 },
+        ],
+      },
+      options: { responsive: true, plugins: { legend: { position: 'top' } }, scales: { y: { beginAtZero: true } } },
+    });
+  } catch { $v.html('<p class="text-red-500">Failed to load trend data.</p>'); }
+}
+
+// ── Scan Comparison ──
+async function compareScanIds(id1, id2) {
+  const $v = $('#report-viewer');
+  if (!$v.length) return;
+  $v.html('<div class="animate-pulse text-gray-400">Comparing scans...</div>');
+
+  try {
+    const data = await api('GET', `/reports/compare?id1=${id1}&id2=${id2}`);
+    const { scan1: s1, scan2: s2, delta, newFindings, fixedFindings } = data;
+
+    const deltaColor = (v) => v > 0 ? 'text-red-600' : v < 0 ? 'text-green-600' : 'text-gray-400';
+    const deltaIcon = (v) => v > 0 ? '▲ +' + v : v < 0 ? '▼ ' + v : '—';
+
+    $v.html(`
+      <div class="mb-4">
+        <h3 class="text-lg font-bold">Scan Comparison</h3>
+        <p class="text-sm text-gray-500">${s1.repo} / ${s1.ref}</p>
+      </div>
+
+      <div class="grid grid-cols-2 gap-4 mb-6">
+        <div class="bg-white border rounded-lg p-4">
+          <div class="text-xs text-gray-500 mb-1">Scan 1 (older)</div>
+          <div class="font-mono text-sm font-bold">${s1.id}</div>
+          <div class="text-xs text-gray-500 mt-1">${formatDate(s1.timestamp)}</div>
+          <div class="flex gap-3 mt-2 text-sm">
+            <span class="text-red-600">${s1.summary?.error || 0}E</span>
+            <span class="text-yellow-600">${s1.summary?.warning || 0}W</span>
+            <span class="text-blue-600">${s1.summary?.note || 0}N</span>
+          </div>
+        </div>
+        <div class="bg-white border rounded-lg p-4">
+          <div class="text-xs text-gray-500 mb-1">Scan 2 (newer)</div>
+          <div class="font-mono text-sm font-bold">${s2.id}</div>
+          <div class="text-xs text-gray-500 mt-1">${formatDate(s2.timestamp)}</div>
+          <div class="flex gap-3 mt-2 text-sm">
+            <span class="text-red-600">${s2.summary?.error || 0}E</span>
+            <span class="text-yellow-600">${s2.summary?.warning || 0}W</span>
+            <span class="text-blue-600">${s2.summary?.note || 0}N</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-3 gap-4 mb-6">
+        <div class="bg-gray-50 rounded-lg p-3 text-center">
+          <div class="text-sm font-medium ${deltaColor(delta.errors.change)}">${deltaIcon(delta.errors.change)}</div>
+          <div class="text-xs text-gray-500">Errors</div>
+        </div>
+        <div class="bg-gray-50 rounded-lg p-3 text-center">
+          <div class="text-sm font-medium ${deltaColor(delta.warnings.change)}">${deltaIcon(delta.warnings.change)}</div>
+          <div class="text-xs text-gray-500">Warnings</div>
+        </div>
+        <div class="bg-gray-50 rounded-lg p-3 text-center">
+          <div class="text-sm font-medium ${deltaColor(delta.notes.change)}">${deltaIcon(delta.notes.change)}</div>
+          <div class="text-xs text-gray-500">Notes</div>
+        </div>
+      </div>
+
+      ${newFindings.length > 0 ? `
+      <div class="mb-6">
+        <h4 class="font-semibold text-sm mb-2 text-red-600">New Findings (${newFindings.length})</h4>
+        <p class="text-xs text-gray-500 mb-2">Issues introduced since previous scan</p>
+        <table class="w-full text-xs">
+          <thead><tr class="border-b bg-red-50"><th class="py-1 px-2 text-left">Sev</th><th class="py-1 px-2 text-left">Engine</th><th class="py-1 px-2 text-left">File</th><th class="py-1 px-2 text-left">Line</th><th class="py-1 px-2 text-left">Rule</th><th class="py-1 px-2 text-left">Message</th></tr></thead>
+          <tbody>${newFindings.slice(0, 50).map(f => `
+            <tr class="border-b hover:bg-red-50/50">
+              <td class="py-1 px-2">${severityBadge(f.level)}</td>
+              <td class="py-1 px-2">${f.engine}</td>
+              <td class="py-1 px-2 font-mono truncate max-w-[150px]" title="${escapeHtml(f.file)}">${escapeHtml(f.file.split('/').pop())}</td>
+              <td class="py-1 px-2">${f.line}</td>
+              <td class="py-1 px-2 font-mono">${escapeHtml(f.ruleId || '')}</td>
+              <td class="py-1 px-2 truncate max-w-xs" title="${escapeHtml(f.message)}">${escapeHtml(f.message)}</td>
+            </tr>
+          `).join('')}</tbody>
+        </table>
+        ${newFindings.length > 50 ? '<p class="text-xs text-gray-400 mt-1">Showing first 50 of ' + newFindings.length + '</p>' : ''}
+      </div>` : '<div class="mb-6 p-4 bg-green-50 rounded text-sm text-green-700">No new findings introduced.</div>'}
+
+      ${fixedFindings.length > 0 ? `
+      <div class="mb-6">
+        <h4 class="font-semibold text-sm mb-2 text-green-600">Fixed Findings (${fixedFindings.length})</h4>
+        <p class="text-xs text-gray-500 mb-2">Issues resolved since previous scan</p>
+        <table class="w-full text-xs">
+          <thead><tr class="border-b bg-green-50"><th class="py-1 px-2 text-left">Sev</th><th class="py-1 px-2 text-left">Engine</th><th class="py-1 px-2 text-left">File</th><th class="py-1 px-2 text-left">Line</th><th class="py-1 px-2 text-left">Rule</th><th class="py-1 px-2 text-left">Message</th></tr></thead>
+          <tbody>${fixedFindings.slice(0, 50).map(f => `
+            <tr class="border-b hover:bg-green-50/50">
+              <td class="py-1 px-2">${severityBadge(f.level)}</td>
+              <td class="py-1 px-2">${f.engine}</td>
+              <td class="py-1 px-2 font-mono truncate max-w-[150px]" title="${escapeHtml(f.file)}">${escapeHtml(f.file.split('/').pop())}</td>
+              <td class="py-1 px-2">${f.line}</td>
+              <td class="py-1 px-2 font-mono">${escapeHtml(f.ruleId || '')}</td>
+              <td class="py-1 px-2 truncate max-w-xs" title="${escapeHtml(f.message)}">${escapeHtml(f.message)}</td>
+            </tr>
+          `).join('')}</tbody>
+        </table>
+        ${fixedFindings.length > 50 ? '<p class="text-xs text-gray-400 mt-1">Showing first 50 of ' + fixedFindings.length + '</p>' : ''}
+      </div>` : '<div class="mb-6 p-4 bg-gray-50 rounded text-sm text-gray-500">No findings were fixed.</div>'}
+
+      <div class="flex gap-2">
+        <button onclick="viewReport('${s1.id}')" class="text-xs bg-gray-100 px-3 py-1.5 rounded hover:bg-gray-200">View Scan 1</button>
+        <button onclick="viewReport('${s2.id}')" class="text-xs bg-gray-100 px-3 py-1.5 rounded hover:bg-gray-200">View Scan 2</button>
+        <button onclick="showRefTrend('${s1.repo}', '${s1.ref}')" class="text-xs bg-blue-100 px-3 py-1.5 rounded hover:bg-blue-200 text-blue-700">Back to Trend</button>
+      </div>
+    `);
+  } catch { $v.html('<p class="text-red-500">Failed to compare scans.</p>'); }
+}
+
+// ── Init ──
+$(document).ready(() => {
+  checkHealth();
+  setInterval(checkHealth, 30000);
+  navigate();
+});
+</script>
+</body>
+</html>

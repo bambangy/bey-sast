@@ -1,0 +1,27 @@
+{
+  "name": "bey-sast",
+  "version": "1.0.0",
+  "description": "Bey-SAST — Static Application Security Testing Platform",
+  "type": "module",
+  "bin": {
+    "bey-sast": "./bin/bey-sast.js"
+  },
+  "scripts": {
+    "start": "node src/api/server.js",
+    "cli": "node bin/bey-sast.js"
+  },
+  "dependencies": {
+    "commander": "^12.0.0",
+    "inquirer": "^10.0.0",
+    "express": "^4.18.0",
+    "cors": "^2.8.5",
+    "eslint": "^9.0.0",
+    "@microsoft/eslint-formatter-sarif": "^3.0.0",
+    "eslint-plugin-security": "^3.0.0",
+    "glob": "^11.0.0",
+    "uuid": "^10.0.0",
+    "chalk": "^5.0.0",
+    "simple-git": "^3.0.0",
+    "archiver": "^7.0.0"
+  }
+}
